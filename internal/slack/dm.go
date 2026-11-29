@@ -111,7 +111,7 @@ func (h *EventHandler) submitConfirmedDM(channel, promptTS, threadTS, sourceTS, 
 		if errors.As(err, &conflict) && conflict.Code == "23505" && conflict.ConstraintName == "idx_confessions_reply_key" {
 			existing, err := h.queries.GetConfessionByReplyKey(ctx, replyKey(secret, userID))
 			if err == nil && existing.ReviewTs.Valid {
-				h.sendDMNotice(channel, userID, promptTS, dmReceipt(existing.ID, secret))
+				h.sendDMReceipt(channel, userID, promptTS, existing.ID, secret)
 			}
 			return
 		}
@@ -124,17 +124,21 @@ func (h *EventHandler) submitConfirmedDM(channel, promptTS, threadTS, sourceTS, 
 		h.sendDMNotice(channel, userID, "", fmt.Sprintf("I couldn't confirm that post #%d reached the mod queue. Check with a mod before resending.", conf.ID))
 		return
 	}
-	h.sendDMNotice(channel, userID, promptTS, dmReceipt(conf.ID, secret))
+	h.sendDMReceipt(channel, userID, promptTS, conf.ID, secret)
 }
 
-func dmReceipt(id int64, secret string) string {
-	return fmt.Sprintf("Post #%d was sent for review. Your anonymous reply key is `%s`. Save it somewhere private before this message disappears.", id, secret)
+func (h *EventHandler) sendDMReceipt(channel, userID, promptTS string, id int64, secret string) {
+	body := fmt.Sprintf("your anon post is *#%d*.\n\n_your anon reply key:_\n`%s`\n\nkeep it safe, you'll need it to reply anonymously from your post's thread.", id, secret)
+	h.sendDMNotice(channel, userID, promptTS, body, slack.MsgOptionBlocks(
+		slack.NewSectionBlock(vmdtxt(body), nil, nil),
+	))
 }
 
-func (h *EventHandler) sendDMNotice(channel, userID, deletePromptTS, text string) {
+func (h *EventHandler) sendDMNotice(channel, userID, deletePromptTS, text string, options ...slack.MsgOption) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := h.client.PostEphemeralContext(ctx, channel, userID, slack.MsgOptionText(text, false)); err != nil {
+	options = append([]slack.MsgOption{slack.MsgOptionText(text, false)}, options...)
+	if _, err := h.client.PostEphemeralContext(ctx, channel, userID, options...); err != nil {
 		log.Print("could not send ephemeral DM submission notice")
 		return
 	}
