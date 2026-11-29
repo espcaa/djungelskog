@@ -97,7 +97,7 @@ func (h *EventHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.handleEvent(w, body)
+	h.handleEvent(w, r.Context(), body)
 }
 
 func (h *EventHandler) handleForm(w http.ResponseWriter, r *http.Request, body []byte) {
@@ -165,6 +165,10 @@ func (h *EventHandler) handleBlockActions(w http.ResponseWriter, ic slack.Intera
 		return
 	}
 	a := ic.ActionCallback.BlockActions[0]
+	if a.ActionID == submitDMActionID {
+		h.handleDMConfirmation(w, ic, a)
+		return
+	}
 	id, err := strconv.ParseInt(a.Value, 10, 64)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -242,29 +246,42 @@ func (h *EventHandler) handleAnonPostSubmit(w http.ResponseWriter, ic slack.Inte
 		return
 	}
 
-	conf, err := h.queries.CreateConfession(context.Background(), db.CreateConfessionParams{
-		Text:        text,
-		ReplyKey:    replyKey(secret, ic.User.ID),
-		PostChannel: h.config.Channels.Post,
-	})
+	ctx := context.Background()
+	conf, err := h.createConfession(ctx, text, secret, ic.User.ID)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-
-	_, ts, err := h.client.PostMessage(h.config.Channels.Review, slack.MsgOptionBlocks(h.reviewBlocks(conf.ID, text)...))
-	if err != nil {
-		log.Printf("posting to review channel: %v", err)
-	} else if ts != "" {
-		if _, err := h.queries.SetConfessionReviewTs(context.Background(), db.SetConfessionReviewTsParams{
-			ID:       conf.ID,
-			ReviewTs: pgtype.Text{String: ts, Valid: true},
-		}); err != nil {
-			log.Printf("storing review ts: %v", err)
-		}
+	if err := h.sendForReview(ctx, conf); err != nil {
+		log.Printf("could not confirm review delivery for confession %d", conf.ID)
 	}
 
 	respondView(w, slack.NewUpdateViewSubmissionResponse(h.confirmationView(conf.ID, secret)))
+}
+
+func (h *EventHandler) createConfession(ctx context.Context, text, secret, userID string) (db.Confession, error) {
+	return h.queries.CreateConfession(ctx, db.CreateConfessionParams{
+		Text:        text,
+		ReplyKey:    replyKey(secret, userID),
+		PostChannel: h.config.Channels.Post,
+	})
+}
+
+func (h *EventHandler) sendForReview(ctx context.Context, conf db.Confession) error {
+	_, ts, err := h.client.PostMessageContext(ctx, h.config.Channels.Review, slack.MsgOptionBlocks(h.reviewBlocks(conf.ID, conf.Text)...))
+	if err != nil {
+		return err
+	}
+	if ts == "" {
+		return errors.New("missing review message timestamp")
+	}
+	if _, err := h.queries.SetConfessionReviewTs(ctx, db.SetConfessionReviewTsParams{
+		ID:       conf.ID,
+		ReviewTs: pgtype.Text{String: ts, Valid: true},
+	}); err != nil {
+		log.Printf("could not store review message timestamp for confession %d", conf.ID)
+	}
+	return nil
 }
 
 func (h *EventHandler) handleTwSubmit(w http.ResponseWriter, ic slack.InteractionCallback) {
@@ -295,7 +312,6 @@ func (h *EventHandler) acceptConfession(w http.ResponseWriter, ic slack.Interact
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	log.Printf("confession %d: text=%q post_channel=%q review_ts=%v status=%q", conf.ID, conf.Text, conf.PostChannel, conf.ReviewTs, conf.Status)
 
 	var ts string
 	var threadTs pgtype.Text
@@ -410,7 +426,6 @@ func (h *EventHandler) rejectConfession(w http.ResponseWriter, ic slack.Interact
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	log.Printf("confession %d: text=%q post_channel=%q review_ts=%v status=%q", conf.ID, conf.Text, conf.PostChannel, conf.ReviewTs, conf.Status)
 
 	conf, err = h.queries.RejectConfession(ctx, conf.ID)
 	if err != nil {
@@ -500,7 +515,7 @@ func (h *EventHandler) updateReviewMessage(_ context.Context, conf db.Confession
 	log.Printf("updated review message ts=%q for confession %d", conf.ReviewTs.String, conf.ID)
 }
 
-func (h *EventHandler) handleEvent(w http.ResponseWriter, body []byte) {
+func (h *EventHandler) handleEvent(w http.ResponseWriter, ctx context.Context, body []byte) {
 	ev, err := slackevents.ParseEvent(json.RawMessage(body), slackevents.OptionNoVerifyToken())
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -517,18 +532,14 @@ func (h *EventHandler) handleEvent(w http.ResponseWriter, body []byte) {
 		w.Header().Set("Content-Type", "text/plain")
 		w.Write([]byte(challenge.Challenge))
 	case slackevents.CallbackEvent:
-		h.handleCallback(&ev)
-		w.WriteHeader(http.StatusOK)
-	}
-}
-
-func (h *EventHandler) handleCallback(ev *slackevents.EventsAPIEvent) {
-	switch e := ev.InnerEvent.Data.(type) {
-	case *slackevents.MessageEvent:
-		if e.BotID != "" {
-			return
+		if e, ok := ev.InnerEvent.Data.(*slackevents.MessageEvent); ok {
+			if err := h.promptForDM(ctx, e); err != nil {
+				log.Print("could not send DM submission prompt")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 		}
-		log.Printf("message from %s in %s: %s", e.User, e.Channel, e.Text)
+		w.WriteHeader(http.StatusOK)
 	}
 }
 

@@ -8,6 +8,10 @@
     "background_color": "#835C3B"
   },
   "features": {
+    "app_home": {
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    },
     "bot_user": {
       "display_name": "djungelskog",
       "always_online": true
@@ -31,10 +35,14 @@
   },
   "oauth_config": {
     "scopes": {
-      "bot": ["commands", "chat:write"]
+      "bot": ["commands", "chat:write", "im:history"]
     }
   },
   "settings": {
+    "event_subscriptions": {
+      "request_url": "https://djungelskog.hackclub.cc/events",
+      "bot_events": ["message.im"]
+    },
     "interactivity": {
       "is_enabled": true,
       "request_url": "https://djungelskog.hackclub.cc/events"
