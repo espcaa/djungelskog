@@ -19,7 +19,6 @@ import (
 
 const (
 	submitDMActionID = "submit_dm_confession"
-	dmPreviewBlockID = "dm_confession_preview"
 	maxDMRunes       = 2900
 )
 
@@ -29,21 +28,25 @@ func (h *EventHandler) promptForDM(ctx context.Context, e *slackevents.MessageEv
 		return nil
 	}
 
+	threadTS := e.ThreadTimeStamp
+	if threadTS == "" {
+		threadTS = e.TimeStamp
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if utf8.RuneCountInString(text) > maxDMRunes {
-		_, _, err := h.client.PostMessageContext(ctx, e.Channel, slack.MsgOptionText("That message is too long to submit. Shorten it and send it again.", false))
+		_, _, err := h.client.PostMessageContext(ctx, e.Channel, slack.MsgOptionTS(threadTS),
+			slack.MsgOptionText("That message is too long to submit. Shorten it and send it again.", false))
 		return err
 	}
 
 	prompt := "Submit this?"
 	_, _, err := h.client.PostMessageContext(ctx, e.Channel,
+		slack.MsgOptionTS(threadTS),
 		slack.MsgOptionText(prompt, false),
 		slack.MsgOptionBlocks(
 			slack.NewSectionBlock(ptxt(prompt), nil, nil),
-			slack.NewSectionBlock(slack.NewTextBlockObject(slack.PlainTextType, text, false, false), nil, nil,
-				slack.SectionBlockOptionBlockID(dmPreviewBlockID)),
-			slack.NewActionBlock("dm_submission_actions", slack.NewButtonBlockElement(submitDMActionID, e.TimeStamp, ptxt("Yep!")).WithStyle(slack.StylePrimary)),
+			slack.NewActionBlock("dm_submission_actions", slack.NewButtonBlockElement(submitDMActionID, threadTS+":"+e.TimeStamp, ptxt("Yep!")).WithStyle(slack.StylePrimary)),
 		),
 	)
 	return err
@@ -51,27 +54,33 @@ func (h *EventHandler) promptForDM(ctx context.Context, e *slackevents.MessageEv
 
 func (h *EventHandler) handleDMConfirmation(w http.ResponseWriter, ic slack.InteractionCallback, action *slack.BlockAction) {
 	channel, promptTS := ic.Container.ChannelID, ic.Container.MessageTs
-	text := dmPreviewText(ic.Message.Blocks.BlockSet)
+	threadTS, sourceTS, ok := strings.Cut(action.Value, ":")
 	w.WriteHeader(http.StatusOK)
-	if !strings.HasPrefix(channel, "D") || ic.Container.Type != "message" || promptTS == "" || ic.User.ID == "" || action.Value == "" || text == "" {
+	if !strings.HasPrefix(channel, "D") || ic.Container.Type != "message" || promptTS == "" || ic.User.ID == "" || !ok || threadTS == "" || sourceTS == "" {
 		return
 	}
 
-	go h.submitConfirmedDM(channel, promptTS, action.Value, ic.User.ID, text)
+	go h.submitConfirmedDM(channel, promptTS, threadTS, sourceTS, ic.User.ID)
 }
 
-func dmPreviewText(blocks []slack.Block) string {
-	for _, block := range blocks {
-		section, ok := block.(*slack.SectionBlock)
-		if !ok || section.BlockID != dmPreviewBlockID || section.Text == nil || section.Text.Type != slack.PlainTextType {
-			continue
-		}
-		text := strings.TrimSpace(section.Text.Text)
-		if utf8.RuneCountInString(text) <= maxDMRunes {
-			return text
+func (h *EventHandler) readDMText(ctx context.Context, channel, threadTS, sourceTS, userID string) (string, error) {
+	params := &slack.GetConversationRepliesParameters{ChannelID: channel, Timestamp: threadTS, Limit: 1}
+	if sourceTS != threadTS {
+		params.Oldest, params.Latest, params.Inclusive, params.Limit = sourceTS, sourceTS, true, 2
+	}
+	messages, _, _, err := h.client.GetConversationRepliesContext(ctx, params)
+	if err != nil {
+		return "", err
+	}
+	for _, message := range messages {
+		if message.Timestamp == sourceTS && message.User == userID && message.BotID == "" && message.SubType == "" {
+			text := strings.TrimSpace(message.Text)
+			if text != "" && utf8.RuneCountInString(text) <= maxDMRunes {
+				return text, nil
+			}
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func (h *EventHandler) dmReplySecret(channel, sourceTS, userID string) string {
@@ -80,9 +89,20 @@ func (h *EventHandler) dmReplySecret(channel, sourceTS, userID string) string {
 	return fmt.Sprintf("%x", mac.Sum(nil)[:16])
 }
 
-func (h *EventHandler) submitConfirmedDM(channel, promptTS, sourceTS, userID, text string) {
+func (h *EventHandler) submitConfirmedDM(channel, promptTS, threadTS, sourceTS, userID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
+
+	text, err := h.readDMText(ctx, channel, threadTS, sourceTS, userID)
+	if err != nil {
+		log.Print("could not read original DM for submission")
+		h.sendDMNotice(channel, userID, "", "I couldn't read your message. Try clicking Yep! again.")
+		return
+	}
+	if text == "" {
+		h.sendDMNotice(channel, userID, "", "I couldn't find a valid message to submit. It may have been edited or deleted.")
+		return
+	}
 
 	secret := h.dmReplySecret(channel, sourceTS, userID)
 	conf, err := h.createConfession(ctx, text, secret, userID)
@@ -91,33 +111,36 @@ func (h *EventHandler) submitConfirmedDM(channel, promptTS, sourceTS, userID, te
 		if errors.As(err, &conflict) && conflict.Code == "23505" && conflict.ConstraintName == "idx_confessions_reply_key" {
 			existing, err := h.queries.GetConfessionByReplyKey(ctx, replyKey(secret, userID))
 			if err == nil && existing.ReviewTs.Valid {
-				h.updateDMPrompt(channel, promptTS, dmReceipt(existing.ID, secret))
+				h.sendDMNotice(channel, userID, promptTS, dmReceipt(existing.ID, secret))
 			}
 			return
 		}
 		log.Print("could not save confirmed DM submission")
-		h.updateDMPrompt(channel, promptTS, "I couldn't confirm your submission. Check with a mod before resending.")
+		h.sendDMNotice(channel, userID, "", "I couldn't confirm your submission. Check with a mod before resending.")
 		return
 	}
 	if err := h.sendForReview(ctx, conf); err != nil {
 		log.Printf("could not confirm review delivery for confession %d", conf.ID)
-		h.updateDMPrompt(channel, promptTS, fmt.Sprintf("I couldn't confirm that post #%d reached the mod queue. Check with a mod before resending.", conf.ID))
+		h.sendDMNotice(channel, userID, "", fmt.Sprintf("I couldn't confirm that post #%d reached the mod queue. Check with a mod before resending.", conf.ID))
 		return
 	}
-	h.updateDMPrompt(channel, promptTS, dmReceipt(conf.ID, secret))
+	h.sendDMNotice(channel, userID, promptTS, dmReceipt(conf.ID, secret))
 }
 
 func dmReceipt(id int64, secret string) string {
-	return fmt.Sprintf("Post #%d was sent for review. Your anonymous reply key is `%s`. Keep it private.", id, secret)
+	return fmt.Sprintf("Post #%d was sent for review. Your anonymous reply key is `%s`. Save it somewhere private before this message disappears.", id, secret)
 }
 
-func (h *EventHandler) updateDMPrompt(channel, ts, text string) {
+func (h *EventHandler) sendDMNotice(channel, userID, deletePromptTS, text string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, _, _, err := h.client.UpdateMessageContext(ctx, channel, ts,
-		slack.MsgOptionText(text, false),
-		slack.MsgOptionBlocks(slack.NewSectionBlock(mdtxt(text), nil, nil)),
-	); err != nil {
-		log.Print("could not update DM submission prompt")
+	if _, err := h.client.PostEphemeralContext(ctx, channel, userID, slack.MsgOptionText(text, false)); err != nil {
+		log.Print("could not send ephemeral DM submission notice")
+		return
+	}
+	if deletePromptTS != "" {
+		if _, _, err := h.client.DeleteMessageContext(ctx, channel, deletePromptTS); err != nil && !isMessageNotFound(err) {
+			log.Print("could not delete DM submission prompt")
+		}
 	}
 }
